@@ -3,21 +3,53 @@
 {% block heading %}试取结果{% endblock %}
 {% block body %}
 
-<div class="msg {{ 'ok' if summary.match and summary.status == summary.expected_status else 'err' }}">
+{% set healthy = summary.verdict in ['pass', 'pass-local'] and summary.status == summary.expected_status %}
+<div class="msg {{ 'ok' if healthy else 'err' }}" id="verdict-banner"
+     data-verdict="{{ summary.verdict }}" data-release-id="{{ summary.release_id }}">
   {{ summary.request }} → HTTP {{ summary.status }}（预期 {{ summary.expected_status }}）
-  {% if summary.match %}，收到的字节与本地成品快照一致{% else %}，字节核对不一致{% endif %}
+  {% if summary.verdict == 'pass' %}
+    ，<strong>校验通过</strong>：收到的字节与发布 #{{ summary.release_id }} 时登记的区间 SHA-256 一致（收到的字节与本地成品快照一致）。
+  {% elif summary.verdict == 'pass-local' %}
+    ，<strong>试取一致</strong>：收到的字节与本地成品快照一致（该区间不是已登记常用区间，无发布时区间摘要，仅能做同卷快照比对）。
+  {% elif summary.verdict == 'corrupt' %}
+    ，<strong>校验未通过（完整性校验失败 / 数据损坏）：发现正文损坏或被改写，坏字节未发出，本次下载已拒绝或中断</strong>。
+  {% elif summary.verdict == 'interrupted' %}
+    ，<strong>传输已中断</strong>，发出的前缀均已通过核验，坏字节未发出。
+  {% else %}
+    ，<strong>字节核对不一致，试取未通过（校验失败）</strong>。
+  {% endif %}
 </div>
 
+{% if summary.reason %}
+<div class="msg err" id="verify-reason">
+  <strong>原因说明：</strong>{{ summary.reason }}
+</div>
+{% endif %}
+
 <table>
+  <tr><th>结论</th><td id="verdict">{{ {
+      'pass': '通过（已按发布时 SHA-256 核验）',
+      'pass-local': '基本一致（仅同卷快照比对，缺少发布时区间资料）',
+      'corrupt': '未通过：正文损坏/被改写，已拒绝或中断',
+      'interrupted': '传输中断（坏字节未发出）',
+      'mismatch': '未通过：字节核对不一致',
+      'error': '试取出错'
+    }.get(summary.verdict, summary.verdict) }}</td></tr>
+  <tr><th>实际响应的发布号</th><td><strong id="served-release">#{{ summary.release_id }}</strong>
+      <span class="hint">（实际响应发布号，即响应头 X-Release-Id：{{ summary.release_id }}{% if not summary.release_header_seen %}，本次响应未带该头，按当前生效发布显示{% endif %}）</span></td></tr>
   <tr><th>实际打开正文文件数</th><td><strong id="opened">{{ summary.body_files_opened if summary.body_files_opened is not none else '（未能取回服务端计数）' }}</strong>
     {% if summary.planned_opens is not none %}（按布局计划 {{ summary.planned_opens }}）{% endif %}</td></tr>
   <tr><th>本次发布新写正文字节数</th><td id="newwrite">{{ summary.release_new_write_bytes }}</td></tr>
   <tr><th>Content-Range</th><td class="mono">{{ summary.content_range }}</td></tr>
   <tr><th>Content-Length</th><td>{{ summary.content_length }}</td></tr>
   <tr><th>收到字节数</th><td>{{ summary.received_bytes }} / 请求 {{ summary.length }}</td></tr>
+  <tr><th>HTTP 状态</th><td>{{ summary.status }}（预期 {{ summary.expected_status }}）</td></tr>
   <tr><th>区间 SHA-256（HTTP 收到）</th><td class="mono">{{ summary.http_sha256 }}</td></tr>
-  <tr><th>区间 SHA-256（本地快照）</th><td class="mono">{{ summary.local_sha256 }}</td></tr>
-  <tr><th>发布号</th><td>#{{ summary.release_id }}</td></tr>
+  <tr><th>区间 SHA-256（本地快照复读）</th><td class="mono">{{ summary.local_sha256 }}</td></tr>
+  <tr><th>发布时登记的区间 SHA-256</th><td class="mono" id="trusted-sha">{{ summary.trusted_sha256 or '（无：该区间不是已登记常用区间，或旧卷资料尚未补齐）' }}</td></tr>
+  <tr><th>核验依据</th><td class="mono">{{ summary.trust_source or 'local-snapshot-only' }}
+      {% if summary.server_integrity_ok is not none %}· 服务端核验结论：{{ '通过' if summary.server_integrity_ok else '未通过' }}{% endif %}</td></tr>
+  <tr><th>发布号（兼容字段）</th><td>#{{ summary.release_id }}</td></tr>
 </table>
 
 <h2>本区间触及的正文段</h2>
@@ -28,6 +60,6 @@
       <td class="{{ 'reuse' if s.source == 'reuse' else 'build' }}">{{ '复用整片' if s.source == 'reuse' else '新建拼接' }}</td></tr>
   {% endfor %}
 </table>
-<p class="hint">试取经回环 TCP 发出真实 HTTP Range 请求；打开文件数与字节统计来自实际服务该请求的读取过程。</p>
+<p class="hint">试取经回环 TCP 发出真实 HTTP Range 请求；常用区间按对应发布时登记的 SHA-256 核验，先核验后发送，损坏时返回 500 或中断传输。打开文件数与字节统计来自实际服务该请求的读取过程。</p>
 <p><a href="{{ url_for('index') }}">返回概览</a></p>
 {% endblock %}

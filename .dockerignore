@@ -1,7 +1,14 @@
 .git
+.venv
+venv
 tests
 data
+data-*
 __pycache__
 *.pyc
+*.pyo
 .pytest_cache
 *.db
+*.db-wal
+*.db-shm
+*.log

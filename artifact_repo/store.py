@@ -72,6 +72,34 @@ class DigestMismatch(RepoError):
     pass
 
 
+class BodyIntegrityError(DigestMismatch):
+    """Bytes read from a volume body disagree with publish-time material.
+
+    Raised while serving or verifying a release when the bytes on disk no
+    longer match the SHA-256 registered when that release was published
+    (typically an equal-length in-place rewrite or bit rot on the volume).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        release_id: int | None = None,
+        expected_sha256: str | None = None,
+        actual_sha256: str | None = None,
+        body_id: str | None = None,
+        start: int | None = None,
+        length: int | None = None,
+    ):
+        super().__init__(message)
+        self.release_id = release_id
+        self.expected_sha256 = expected_sha256
+        self.actual_sha256 = actual_sha256
+        self.body_id = body_id
+        self.start = start
+        self.length = length
+
+
 class WriteFailure(RepoError):
     pass
 
@@ -198,6 +226,9 @@ class Repo:
         self.chunk_size = chunk_size
         self._lock = threading.RLock()
         self._publish_lock = threading.Lock()
+        # Serialises lazy backfill of legacy range verification material so a
+        # burst of requests for one old release triggers at most one audit.
+        self._material_lock = threading.Lock()
         os.makedirs(self.body_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
         self._init_db()
@@ -305,6 +336,65 @@ class Repo:
                     conn.execute("DELETE FROM meta WHERE key='active_release_id'")
         self.gc()
         self._sweep_orphan_files()
+        # Best-effort legacy migration: releases whose hot ranges predate
+        # publish-time digests are audited against product_sha256 and
+        # backfilled.  Never fatal: a corrupt old volume must not stop startup
+        # or block publishing a new release.
+        try:
+            self.backfill_legacy_materials()
+        except Exception:  # pragma: no cover - defensive startup boundary
+            log.exception("legacy range-material backfill sweep failed")
+
+    def backfill_legacy_materials(self) -> list[int]:
+        """Audit/backfill every release missing range digests.
+
+        Returns the release ids that were backfilled.  Corrupt releases are
+        recorded as failed attempts (so the web UI can explain the reason)
+        and skipped; the exception does not escape.
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                # Only audit releases that still retain body references.  The
+                # startup GC has already dropped references (and files) for
+                # retired, unpinned releases; auditing those would report a
+                # misleading "corruption" for a normal collection.
+                rows = conn.execute(
+                    "SELECT r.id, r.hot_checks_json FROM releases r "
+                    "WHERE EXISTS (SELECT 1 FROM release_bodies rb "
+                    "              WHERE rb.release_id = r.id) "
+                    "ORDER BY r.id"
+                ).fetchall()
+            finally:
+                conn.close()
+        filled: list[int] = []
+        for row in rows:
+            try:
+                checks = json.loads(row["hot_checks_json"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not checks or all(c.get("sha256") for c in checks):
+                continue
+            release_id = int(row["id"])
+            try:
+                self.ensure_range_materials(release_id)
+                filled.append(release_id)
+            except BodyIntegrityError as exc:
+                log.error(
+                    "startup integrity audit failed for release %s: %s",
+                    release_id,
+                    exc,
+                )
+                try:
+                    self.record_attempt(
+                        False,
+                        f"旧卷发布 #{release_id} 按成品 SHA-256 核对失败，"
+                        f"区间校验资料未补齐：{exc}",
+                        {"release_id": release_id, "kind": "legacy_audit"},
+                    )
+                except Exception:  # pragma: no cover
+                    log.exception("could not record legacy audit failure")
+        return filled
 
     def _clean_tmp(self) -> None:
         for name in os.listdir(self.tmp_dir):
@@ -595,18 +685,36 @@ class Repo:
 
                 # 3. Re-read the assembled product and compare against the
                 #    manifest concatenation digest.  This is the explicit
-                #    "product == shards in manifest order" invariant.
+                #    "product == shards in manifest order" invariant.  In the
+                #    same sequential pass, derive the publish-time SHA-256 of
+                #    every registered hot range: those digests are the trusted
+                #    byte material later Range downloads and trials are checked
+                #    against, so an equal-length rewrite of the volume cannot
+                #    silently serve bad bytes or make a trial self-consistent.
                 actual_hasher = hashlib.sha256()
+                range_hashers = [hashlib.sha256() for _ in plan.checks]
                 built_by_id = {b[0]: b[1] for b in built_specs}
                 for seg in segments:
                     path = self._body_path(
                         self._body_rel_for_id(seg.body_id, shards, built_by_id)
                     )
                     try:
-                        self._feed_file(path, actual_hasher)
+                        read_size = self._scan_product_block(
+                            path,
+                            actual_hasher,
+                            product_offset=seg.offset,
+                            ranges=[(c.start, c.length) for c in plan.checks],
+                            range_hashers=range_hashers,
+                        )
                     except OSError as exc:
                         raise WriteFailure(f"复核成品正文失败：{exc}") from exc
+                    if read_size != seg.size:
+                        raise DigestMismatch(
+                            f"复核成品正文时，正文 {seg.body_id} 实读 {read_size} "
+                            f"字节，发布布局要求 {seg.size} 字节"
+                        )
                 actual_sha = actual_hasher.hexdigest()
+                range_digests = [h.hexdigest() for h in range_hashers]
                 if actual_sha != expected_sha:
                     raise DigestMismatch(
                         "成品字节与按清单拼接分片的结果不一致："
@@ -652,16 +760,20 @@ class Repo:
                         ],
                         separators=(",", ":"),
                     )
+                    checks_payload = [
+                        {
+                            "start": c.start,
+                            "length": c.length,
+                            "max_open": c.max_open,
+                            "opens": c.opens,
+                            # Publish-time trusted byte material for exactly
+                            # this registered range.
+                            "sha256": range_digests[i],
+                        }
+                        for i, c in enumerate(plan.checks)
+                    ]
                     checks_json = json.dumps(
-                        [
-                            {
-                                "start": c.start,
-                                "length": c.length,
-                                "max_open": c.max_open,
-                                "opens": c.opens,
-                            }
-                            for c in plan.checks
-                        ],
+                        checks_payload,
                         separators=(",", ":"),
                     )
                     cur = conn.execute(
@@ -745,6 +857,43 @@ class Repo:
                 hasher.update(chunk)
                 size += len(chunk)
         return size
+
+    def _scan_product_block(
+        self,
+        path: str,
+        product_hasher: "hashlib._Hash",
+        *,
+        product_offset: int,
+        ranges: Sequence[tuple[int, int]],
+        range_hashers: Sequence["hashlib._Hash"],
+    ) -> int:
+        """Hash one segment body for the product and every registered range.
+
+        The file maps 1:1 to one release segment, so file offset ``k`` is
+        product offset ``product_offset + k``.  Only the intersecting slice of
+        each read block is fed to a range hasher.  Returns bytes read.
+        """
+        read_total = 0
+        with open(path, "rb") as fh:
+            while True:
+                block = fh.read(self.chunk_size)
+                if not block:
+                    break
+                block_len = len(block)
+                product_pos = product_offset + read_total
+                product_hasher.update(block)
+                for (cs_raw, length_raw), range_hasher in zip(
+                    ranges, range_hashers
+                ):
+                    cs = int(cs_raw)
+                    ce = cs + int(length_raw)
+                    if product_pos < ce and product_pos + block_len > cs:
+                        lo = max(cs, product_pos) - product_pos
+                        hi = min(ce, product_pos + block_len) - product_pos
+                        if hi > lo:
+                            range_hasher.update(block[lo:hi])
+                read_total += block_len
+        return read_total
 
     def _write_merged_body(
         self,
@@ -921,6 +1070,152 @@ class Repo:
             finally:
                 conn.close()
         return self._row_to_release(row) if row is not None else None
+
+    @staticmethod
+    def find_range_check(
+        release: Release, start: int, length: int
+    ) -> dict | None:
+        """The registered hot-range entry exactly matching this interval."""
+        for check in release.hot_checks or []:
+            try:
+                if int(check.get("start")) == start and int(
+                    check.get("length")
+                ) == length:
+                    return check
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def ensure_range_materials(self, release_id: int) -> Release:
+        """Backfill missing publish-time range digests for a legacy release.
+
+        Old volumes stored only start/length/limits for hot ranges, not their
+        SHA-256.  Before inventing any trusted range material we must prove
+        the volume still holds the published product: read the assembled
+        product once and compare it to the registered ``product_sha256``.
+        Only when that passes are the missing per-range digests computed in
+        the same scan and persisted ("补齐").  A failed audit raises
+        :class:`BodyIntegrityError`; it never blocks publishing a new release.
+        """
+        with self._material_lock:
+            release = self.get_release(release_id)
+            if release is None:
+                raise NoRelease(f"发布 #{release_id} 不存在")
+            checks = release.hot_checks
+            if not checks or all(c.get("sha256") for c in checks):
+                return release
+
+            actual_sha, range_digests, bad_segments = self._audit_product(release)
+            if actual_sha != release.product_sha256 or bad_segments:
+                details = [
+                    f"按登记的成品 SHA-256 整品核对未通过："
+                    f"发布时 {release.product_sha256}，现在实读 {actual_sha}"
+                ]
+                for seg, reason in bad_segments:
+                    details.append(
+                        f"正文 {seg.body_id}（成品偏移 {seg.offset}、"
+                        f"分片 {','.join(str(n) for n in seg.numbers)}）{reason}"
+                    )
+                details.append(
+                    "旧卷缺少区间校验资料且成品已损坏或被改写，"
+                    "不能补齐校验资料；请从可信备份恢复正文，仍可发布新版本"
+                )
+                raise BodyIntegrityError(
+                    "；".join(details),
+                    release_id=release.id,
+                    expected_sha256=release.product_sha256,
+                    actual_sha256=actual_sha,
+                )
+
+            new_checks: list[dict] = []
+            for check, digest in zip(checks, range_digests):
+                item = dict(check)
+                if not item.get("sha256"):
+                    item["sha256"] = digest
+                new_checks.append(item)
+            checks_json = json.dumps(new_checks, separators=(",", ":"))
+            with self._lock, self._tx() as conn:
+                conn.execute(
+                    "UPDATE releases SET hot_checks_json=? WHERE id=?",
+                    (checks_json, release_id),
+                )
+                row = conn.execute(
+                    "SELECT * FROM releases WHERE id=?", (release_id,)
+                ).fetchone()
+            log.info(
+                "release %s: backfilled %d range verification digest(s)",
+                release_id,
+                sum(1 for c in checks if not c.get("sha256")),
+            )
+            return self._row_to_release(row)
+
+    def _audit_product(
+        self, release: Release
+    ) -> tuple[str, list[str], list[tuple[ReleaseSegment, str]]]:
+        """One sequential read of the assembled product.
+
+        Returns the product digest, one digest per registered hot range and a
+        list of segments whose body is missing/truncated/digest-wrong.
+        """
+        product_hasher = hashlib.sha256()
+        segment_hashers = [hashlib.sha256() for _ in release.segments]
+        ranges = [
+            (int(c.get("start", 0)), int(c.get("length", 0)))
+            for c in release.hot_checks
+        ]
+        range_hashers = [hashlib.sha256() for _ in ranges]
+        bad: list[tuple[ReleaseSegment, str]] = []
+
+        for seg, seg_hasher in zip(release.segments, segment_hashers):
+            try:
+                path = self.body_path_for(seg.body_id)
+            except (FileNotFoundError, RepoError) as exc:
+                bad.append((seg, f"正文记录或文件缺失（{exc}）"))
+                continue
+            body_read = 0
+            try:
+                with open(path, "rb") as fh:
+                    while True:
+                        block = fh.read(self.chunk_size)
+                        if not block:
+                            break
+                        body_read += len(block)
+                        product_hasher.update(block)
+                        seg_hasher.update(block)
+                        product_pos = seg.offset + body_read - len(block)
+                        block_len = len(block)
+                        for (cs, length), range_hasher in zip(
+                            ranges, range_hashers
+                        ):
+                            ce = cs + length
+                            if product_pos < ce and product_pos + block_len > cs:
+                                lo = max(cs, product_pos) - product_pos
+                                hi = min(ce, product_pos + block_len) - product_pos
+                                if hi > lo:
+                                    range_hasher.update(block[lo:hi])
+            except OSError as exc:
+                bad.append((seg, f"读取失败：{exc}"))
+                continue
+            if body_read != seg.size:
+                bad.append(
+                    (
+                        seg,
+                        f"长度不符：布局记录 {seg.size} 字节，实读 {body_read} 字节",
+                    )
+                )
+            elif seg_hasher.hexdigest() != seg.sha256:
+                bad.append(
+                    (
+                        seg,
+                        "SHA-256 不符：发布时 "
+                        f"{seg.sha256}，现在实读 {seg_hasher.hexdigest()}",
+                    )
+                )
+        return (
+            product_hasher.hexdigest(),
+            [h.hexdigest() for h in range_hashers],
+            bad,
+        )
 
     def release_list(self, limit: int = 10) -> list[Release]:
         with self._lock:
